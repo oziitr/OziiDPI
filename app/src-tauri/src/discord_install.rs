@@ -351,6 +351,21 @@ pub fn ensure_at(exe: &Path, appdata: &Path, bundle: &Path) -> Result<bool, Stri
     Ok(changed)
 }
 
+/// Flat module directory (`<root>/discord_desktop_core/index.js` ...) that
+/// `ensure_at` fills for this exact Discord version.
+pub fn modules_root_at(exe: &Path, appdata: &Path) -> Result<PathBuf, String> {
+    let version = version(exe).ok_or("Discord sürüm bilgisi okunamadı")?;
+    Ok(appdata
+        .join(data_folder(exe)?)
+        .join(version)
+        .join("modules"))
+}
+
+pub fn modules_root(exe: &Path) -> Result<PathBuf, String> {
+    let appdata = PathBuf::from(std::env::var_os("APPDATA").ok_or("APPDATA bulunamadı")?);
+    modules_root_at(exe, &appdata)
+}
+
 pub fn ensure(exe: &Path) -> Result<bool, String> {
     let appdata = PathBuf::from(std::env::var_os("APPDATA").ok_or("APPDATA bulunamadı")?);
     let bundle = std::env::current_exe()
@@ -439,6 +454,11 @@ mod tests {
         assert_eq!(installed["discord_voice"]["installedVersion"], 7);
         assert!(!ensure_at(&exe, &data, &f.0.join("no-bundle")).unwrap());
         assert_eq!(fs::read(metadata).unwrap(), content);
+        // The flat root handed to Discord as localModulesRoot resolves
+        // require("discord_desktop_core") directly.
+        let root = modules_root_at(&exe, &data).unwrap();
+        assert!(root.join("discord_desktop_core/index.js").is_file());
+        assert!(root.join("discord_desktop_core/core.asar").is_file());
     }
     #[test]
     fn missing_required_module_does_not_partially_write_user_data() {

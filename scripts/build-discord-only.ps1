@@ -24,8 +24,17 @@ New-Item -ItemType Directory -Path $packageDir -Force | Out-Null
 $desktopExe = Join-Path $projectRoot "app\src-tauri\target\release\ozii-dpi.exe"
 Copy-Item -LiteralPath $desktopExe -Destination (Join-Path $packageDir "OziiDPI.exe")
 Copy-Item -LiteralPath (Join-Path $projectRoot "backend\target\release\ozii-cli.exe") -Destination $packageDir
-Copy-Item -LiteralPath (Join-Path $projectRoot "backend\target\release\WinDivert.dll") -Destination $packageDir
-Copy-Item -LiteralPath (Join-Path $projectRoot "engine\bin\ozii-dpi-engine.exe") -Destination $packageDir
+$winDivertDll = Join-Path $projectRoot "backend\target\release\WinDivert.dll"
+if (-not (Test-Path -LiteralPath $winDivertDll)) {
+    $winDivertDll = Join-Path $projectRoot "backend\deps\windivert\WinDivert.dll"
+}
+Copy-Item -LiteralPath $winDivertDll -Destination $packageDir
+# The DPI engine is built into ozii-cli.exe (native desync). The legacy
+# SpoofDPI binary is only needed by the old "ozii-cli start" system-proxy mode.
+$legacyEngine = Join-Path $projectRoot "engine\bin\ozii-dpi-engine.exe"
+if (Test-Path -LiteralPath $legacyEngine) {
+    Copy-Item -LiteralPath $legacyEngine -Destination $packageDir
+}
 Copy-Item -LiteralPath (Join-Path $projectRoot "DISCORD_ONLY_README.txt") -Destination $packageDir
 Copy-Item -LiteralPath (Join-Path $projectRoot "THIRD_PARTY_NOTICES.md") -Destination $packageDir
 Copy-Item -LiteralPath (Join-Path $projectRoot "backend\deps\windivert\LICENSE") -Destination (Join-Path $packageDir "WINDIVERT_LICENSE.txt")

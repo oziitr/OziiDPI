@@ -277,56 +277,20 @@ fn main() {
                 }
             };
 
-            // Locate the engine binary (same search order as the full service).
-            let current_exe = std::env::current_exe().unwrap_or_default();
-            let exe_dir = current_exe
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new(""));
-            let engine_path = {
-                let mut p = exe_dir.join("ozii-dpi-engine.exe");
-                if !p.exists() {
-                    p = exe_dir.join("engine/bin/ozii-dpi-engine.exe");
-                    if !p.exists() {
-                        p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                            .parent()
-                            .unwrap()
-                            .parent()
-                            .unwrap()
-                            .parent()
-                            .unwrap()
-                            .join("engine/bin/ozii-dpi-engine.exe");
-                    }
-                }
-                p
-            };
-            if !engine_path.exists() {
-                eprintln!("Engine binary not found at {}", engine_path.display());
-                std::process::exit(1);
-            }
+            // The DPI engine is built in (ozii_core::desync); no external
+            // engine binary is required any more.
+            let engine_port = 0u16;
 
-            // Deterministic preferred ports (fall back to free ones).
-            let engine_port = match TcpListener::bind(("127.0.0.1", 39571)) {
-                Ok(l) => {
-                    drop(l);
-                    39571
-                }
-                Err(_) => TcpListener::bind(("127.0.0.1", 0))
-                    .ok()
-                    .and_then(|l| l.local_addr().ok())
-                    .map(|a| a.port())
-                    .unwrap_or(39571),
-            };
-            let adapter_port = match TcpListener::bind(("127.0.0.1", 39572)) {
-                Ok(l) => {
-                    drop(l);
-                    39572
-                }
-                Err(_) => TcpListener::bind(("127.0.0.1", 0))
-                    .ok()
-                    .and_then(|l| l.local_addr().ok())
-                    .map(|a| a.port())
-                    .unwrap_or(39572),
-            };
+            // Discord and the Chrome extension are hard-wired to 39572, so a
+            // random fallback port would only produce a silently broken
+            // tunnel. Refuse to start instead and tell the user why.
+            let adapter_port = 39572u16;
+            if TcpListener::bind(("127.0.0.1", adapter_port)).is_err() {
+                eprintln!(
+                    "Port 127.0.0.1:{adapter_port} is in use (another OziiDPI/proxy is running or Windows reserved it)."
+                );
+                std::process::exit(2);
+            }
             let diag_port = match TcpListener::bind(("127.0.0.1", 39574)) {
                 Ok(l) => {
                     drop(l);
@@ -340,9 +304,7 @@ fn main() {
             };
 
             let mut local = match ozii_core::local::LocalProxy::start(
-                engine_path,
                 &dpi_mode,
-                engine_port,
                 adapter_port,
                 diag_port,
             ) {
@@ -399,7 +361,10 @@ fn main() {
             write_runtime_info(&info);
 
             println!("OziiDPI LOCAL proxy is ACTIVE (system untouched).");
-            println!("Engine:   127.0.0.1:{}", engine_port);
+            println!(
+                "Engine:   built-in desync, strategy {} (auto fallback)",
+                local.engine.current_strategy().name()
+            );
             println!("Adapter:  127.0.0.1:{}", adapter_port);
             if let Some(pid) = guard_pid {
                 println!("Guard:    Discord-only (PID {})", pid);

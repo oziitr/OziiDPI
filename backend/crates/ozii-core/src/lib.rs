@@ -1,6 +1,7 @@
 pub mod adapter;
 pub mod app_config;
 pub mod config;
+pub mod desync;
 pub mod diagnostics;
 pub mod domain;
 pub mod engine;

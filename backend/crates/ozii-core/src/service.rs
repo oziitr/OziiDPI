@@ -192,7 +192,7 @@ impl OziiService {
                 let diag_state = self.state.lock().unwrap().diag_state.clone();
                 let adapter = AdapterProxy::start(
                     adapter_port,
-                    engine_port,
+                    crate::desync::DesyncEngine::new(&request.mode),
                     Arc::clone(&allowlist),
                     Arc::clone(&diag_state),
                 );
@@ -345,8 +345,10 @@ impl OziiService {
             return;
         }
         let mut s = self.state.lock().unwrap();
+        // The adapter now hosts the built-in desync engine and speaks the
+        // same CONNECT protocol, so the forwarder tunnels through it.
         let engine_port = match s.active_ports.as_ref() {
-            Some(p) => p.engine,
+            Some(p) => p.adapter,
             None => return,
         };
         let allowlist = Arc::new(DomainAllowlist::discord_default());

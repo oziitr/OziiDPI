@@ -36,6 +36,15 @@ impl DomainAllowlist {
         list.add_domain("discord.co");
         list.add_domain("discordstatus.com");
         list.add_domain("dis.gd");
+        list.add_domain("discordcdn.com");
+        list.add_domain("discordsays.com");
+        list.add_domain("discord-activities.com");
+        list.add_domain("discordactivities.com");
+        list.add_domain("discord.store");
+        list.add_domain("discord.tools");
+        list.add_domain("discord.design");
+        list.add_domain("discordmerch.com");
+        list.add_domain("discordpartygames.com");
         list
     }
 

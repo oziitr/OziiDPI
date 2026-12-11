@@ -87,6 +87,7 @@ impl UpdaterForwarder {
             while r_flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
                         let al = Arc::clone(&allowlist);
                         let diag = Arc::clone(&diagnostics);
                         let run = Arc::clone(&r_flag);

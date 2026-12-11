@@ -121,7 +121,11 @@ fn discord_pids() -> Vec<u32> {
     result
 }
 
-fn launch_discord_process(executable: &Path) -> Result<Child, String> {
+/// How long the patched build_info.json stays in place. Discord reads it
+/// once at startup; slow disks can take well over the old 2 seconds.
+const BUILD_INFO_RESTORE_DELAY: Duration = Duration::from_secs(20);
+
+fn launch_discord_process(executable: &Path, modules_root: &Path) -> Result<Child, String> {
     let resources = executable
         .parent()
         .ok_or_else(|| "Discord uygulama klasörü bulunamadı".to_string())?
@@ -139,10 +143,18 @@ fn launch_discord_process(executable: &Path) -> Result<Child, String> {
         .map_err(|error| format!("Discord build_info.json okunamadı: {error}"))?;
     let mut value: Value = serde_json::from_slice(&original)
         .map_err(|error| format!("Discord build_info.json geçersiz: {error}"))?;
-    value
+    let object = value
         .as_object_mut()
-        .ok_or_else(|| "Discord build_info.json nesne değil".to_string())?
-        .insert("disableUpdater".to_string(), Value::Bool(true));
+        .ok_or_else(|| "Discord build_info.json nesne değil".to_string())?;
+    object.insert("disableUpdater".to_string(), Value::Bool(true));
+    // Since Discord 1.0.92xx, a disabled updater registers module paths
+    // ONLY from localModulesRoot. Without it require("discord_desktop_core")
+    // fails ("A fatal Javascript error occured"). Point it at the flat,
+    // same-version module directory prepared by discord_install::ensure.
+    object.insert(
+        "localModulesRoot".to_string(),
+        Value::String(modules_root.to_string_lossy().into_owned()),
+    );
     fs::write(&backup, &original)
         .map_err(|error| format!("Discord başlangıç yedeği yazılamadı: {error}"))?;
     fs::write(
@@ -152,7 +164,7 @@ fn launch_discord_process(executable: &Path) -> Result<Child, String> {
     )
     .map_err(|error| format!("Discord güncelleyici atlaması uygulanamadı: {error}"))?;
 
-    let mut launched = Command::new(executable)
+    let launched = Command::new(executable)
         .arg(format!("--proxy-server=http://{PROXY_HOST}:{PROXY_PORT}"))
         .arg("--disable-quic")
         .current_dir(executable.parent().unwrap_or_else(|| Path::new(".")))
@@ -160,36 +172,39 @@ fn launch_discord_process(executable: &Path) -> Result<Child, String> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn();
-    if launched.is_ok() {
-        thread::sleep(Duration::from_secs(2));
-    }
-    let mut restore_error = None;
-    for _ in 0..3 {
-        match fs::write(&build_info, &original) {
-            Ok(()) => {
-                restore_error = None;
-                break;
+    let restore = move || {
+        for _ in 0..10 {
+            if fs::write(&build_info, &original).is_ok() {
+                let _ = fs::remove_file(&backup);
+                return Ok(());
             }
-            Err(error) => {
-                restore_error = Some(error);
-                thread::sleep(Duration::from_millis(100));
-            }
+            thread::sleep(Duration::from_millis(200));
         }
-    }
-    if restore_error.is_none() {
-        let _ = fs::remove_file(&backup);
-    }
-    if let Some(error) = restore_error {
-        return Err(format!("Discord build_info.json geri yüklenemedi: {error}"));
-    }
-    if let Ok(child) = &mut launched {
-        if let Ok(Some(exit)) = child.try_wait() {
-            return Err(format!(
-                "Discord başlangıç sırasında kapandı ({exit}); modül uyumluluğunu kontrol edin"
-            ));
+        Err("Discord build_info.json geri yüklenemedi".to_string())
+    };
+
+    let mut child = match launched {
+        Ok(child) => child,
+        Err(error) => {
+            restore()?;
+            return Err(format!("Discord başlatılamadı: {error}"));
         }
+    };
+    thread::sleep(Duration::from_secs(3));
+    if let Ok(Some(exit)) = child.try_wait() {
+        restore()?;
+        return Err(format!(
+            "Discord başlangıç sırasında kapandı ({exit}); modül uyumluluğunu kontrol edin"
+        ));
     }
-    launched.map_err(|error| format!("Discord başlatılamadı: {error}"))
+    // Restore the original file in the background once Discord has surely
+    // read it. If OziiDPI exits first, the backup is restored on next launch;
+    // the patched file itself still starts Discord correctly.
+    thread::spawn(move || {
+        thread::sleep(BUILD_INFO_RESTORE_DELAY.saturating_sub(Duration::from_secs(3)));
+        let _ = restore();
+    });
+    Ok(child)
 }
 
 impl PerAppManager {
@@ -240,6 +255,22 @@ impl PerAppManager {
             if proxy_reachable() {
                 return Ok(());
             }
+            let exited = self
+                .children
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .backend
+                .as_mut()
+                .and_then(|child| child.try_wait().ok().flatten());
+            if let Some(status) = exited {
+                return Err(match status.code() {
+                    Some(2) => format!(
+                        "{PROXY_HOST}:{PROXY_PORT} portu başka bir uygulama tarafından kullanılıyor; \
+                         eski OziiDPI/proxy uygulamalarını kapatıp tekrar deneyin"
+                    ),
+                    _ => format!("OziiDPI backend beklenmedik şekilde kapandı ({status})"),
+                });
+            }
             thread::sleep(Duration::from_millis(250));
         }
         Err("Yerel tünel 20 saniye içinde hazır olmadı".to_string())
@@ -285,8 +316,9 @@ impl PerAppManager {
                     continue;
                 }
             };
+            let modules_root = discord_install::modules_root(&executable)?;
             // Do not silently retry another host after a process has been spawned.
-            let child = launch_discord_process(&executable)?;
+            let child = launch_discord_process(&executable, &modules_root)?;
             let pid = child.id();
             self.children
                 .lock()

@@ -50,6 +50,24 @@ Chrome + OziiDPI uzantısı ─┘
 Oyunlar ve diğer uygulamalar ────────────────────────────────> normal bağlantı
 ```
 
+### Yerleşik DPI motoru (1.2)
+
+DPI aşma artık harici SpoofDPI programı olmadan `ozii-cli.exe` içinde yapılır
+(`backend/crates/ozii-core/src/desync.rs`). Yönetici izni veya sürücü gerekmez.
+
+- **DNS:** ISS DNS'i (ve 53. port yakalama) atlanır. Adlar Yandex `77.88.8.8:1253`,
+  AdGuard/OpenDNS `5353`/`443` gibi alternatif portlardan, olmazsa TCP üzerinden
+  1.1.1.1 / 8.8.8.8 / 9.9.9.9 ile çözülür; engel sayfası ve özel IP yanıtları atılır.
+- **Stratejiler (sırayla, otomatik):** `tlsrec-split` (ClientHello SNI ortasından
+  iki TLS kaydına bölünür + TCP bölme), `sni-split`, `tlsrec-disorder` ve `disorder`
+  (ilk parça TTL=1 ile gönderilir, sıra bozulur), `tlsrec-multi`, `plain`.
+- **Otomatik seçim:** Sunucu TLS yanıtı vermezse (RST/zaman aşımı) aynı ClientHello
+  yeni bağlantıyla sonraki stratejiyle gönderilir. Çalışan strateji
+  `%LOCALAPPDATA%\OziiDPI\strategy.txt` dosyasına kaydedilir ve sonraki açılışta
+  ilk o denenir. Sıfırlamak için bu dosyayı silin.
+- Ayrıntılı bağlantı günlüğü için `OZIIDPI_LOG_CONNECTIONS=1` ortam değişkeni
+  ayarlanabilir (`%LOCALAPPDATA%\OziiDPI\logs\connections.log`).
+
 Yerel backend yalnız `127.0.0.1:39572` üzerinde dinler. Uygulama Windows Internet
 Settings, WinHTTP, hosts, DNS, güvenlik duvarı veya yönlendirme tablosunu global
 olarak değiştirmez.

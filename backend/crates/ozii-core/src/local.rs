@@ -1,32 +1,31 @@
-//! Local-only proxy mode: engine + adapter, NOTHING else.
+//! Local-only proxy mode: native desync engine + adapter, NOTHING else.
 //!
-//! This is the "Discord launcher" companion mode. It starts the DPI engine
-//! and the CONNECT adapter on loopback so that a single application can be
-//! pointed at it with `--proxy-server=http://127.0.0.1:39572`.
+//! This is the "Discord launcher" companion mode. It starts the CONNECT
+//! adapter on loopback so that a single application can be pointed at it
+//! with `--proxy-server=http://127.0.0.1:39572`. DPI circumvention runs
+//! in-process (`crate::desync`): no external engine binary, no driver and
+//! no admin rights are required.
 //!
 //! Deliberately NOT touched (unlike `OziiService::start`):
 //!   - Windows system proxy (ProxyEnable / ProxyServer / AutoConfigURL)
 //!   - PAC server / WinHTTP / winsock
 //!   - hosts file / DNS / routing / firewall
-//!   - the updater forwarder or packet guard
 //!
 //! Stopping this mode leaves the system exactly as it was.
 
 use std::sync::{Arc, Mutex};
 
 use crate::adapter::AdapterProxy;
+use crate::desync::DesyncEngine;
 use crate::diagnostics::{DiagnosticsReporter, DiagnosticsState};
 use crate::domain::DomainAllowlist;
-use crate::engine::spoofdpi::SpoofDpiEngine;
-use crate::engine::{DpiEngine, DpiMode};
+use crate::engine::DpiMode;
 use crate::error::OziiError;
-use std::path::PathBuf;
 
 pub struct LocalProxy {
-    pub engine_port: u16,
     pub adapter_port: u16,
     pub diagnostics_port: u16,
-    engine: SpoofDpiEngine,
+    pub engine: Arc<DesyncEngine>,
     adapter: AdapterProxy,
     reporter: DiagnosticsReporter,
     forwarder: Option<crate::updater_forwarder::UpdaterForwarder>,
@@ -34,33 +33,33 @@ pub struct LocalProxy {
 }
 
 impl LocalProxy {
-    /// Starts engine + adapter + diagnostics reporter. No system state is
-    /// read or written anywhere.
+    /// Starts adapter + diagnostics reporter. No system state is written.
     pub fn start(
-        engine_path: PathBuf,
         mode: &DpiMode,
-        engine_port: u16,
         adapter_port: u16,
         diagnostics_port: u16,
     ) -> Result<Self, OziiError> {
-        let mut engine = SpoofDpiEngine::new(engine_path);
-        let _identity = engine
-            .start("127.0.0.1", engine_port, mode)
-            .map_err(|_| OziiError::EngineStartupFailed)?;
+        // Fail early (instead of inside the listener thread) when the
+        // adapter port is taken, so the caller can report it.
+        drop(
+            std::net::TcpListener::bind(("127.0.0.1", adapter_port))
+                .map_err(|_| OziiError::PortAllocationFailed)?,
+        );
 
+        let engine = DesyncEngine::new(mode);
         let allowlist = Arc::new(DomainAllowlist::discord_default());
         let diag_state = DiagnosticsState::new();
         let adapter = AdapterProxy::start(
             adapter_port,
-            engine_port,
+            Arc::clone(&engine),
             Arc::clone(&allowlist),
             Arc::clone(&diag_state),
         );
         let reporter = DiagnosticsReporter::start(Arc::clone(&diag_state), diagnostics_port);
 
-        // Raw TLS receiver for the process-aware Discord guard. The guard
-        // reflects only verified Discord.exe/Update.exe TCP/443 flows here;
-        // this receiver validates SNI and CONNECTs through the adapter.
+        // Raw TLS receiver for the optional process-aware Discord guard. The
+        // guard reflects only verified Discord.exe/Update.exe TCP/443 flows
+        // here; this receiver validates SNI and CONNECTs through the adapter.
         let forwarder = crate::updater_forwarder::UpdaterForwarder::start_transparent(
             adapter_port,
             Arc::clone(&allowlist),
@@ -71,7 +70,7 @@ impl LocalProxy {
         // previous sessions. Serve a PAC that answers DIRECT so those browsers
         // recover instantly without touching any system setting.
         std::thread::spawn(move || {
-            let response = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nConnection: close\r\nContent-Length: 33\r\n\r\nfunction FindProxyForURL(){return \"DIRECT\";}";
+            let response = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nConnection: close\r\nContent-Length: 44\r\n\r\nfunction FindProxyForURL(){return \"DIRECT\";}";
             if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", 39573)) {
                 for stream in listener.incoming().flatten() {
                     use std::io::{Read, Write};
@@ -85,7 +84,6 @@ impl LocalProxy {
         });
 
         Ok(Self {
-            engine_port,
             adapter_port,
             diagnostics_port,
             engine,
@@ -111,6 +109,5 @@ impl LocalProxy {
         }
         self.reporter.stop();
         self.adapter.stop();
-        let _ = self.engine.stop();
     }
 }

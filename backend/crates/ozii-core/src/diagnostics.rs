@@ -60,6 +60,11 @@ impl DiagnosticsReporter {
             {
                 while r_flag.load(Ordering::Relaxed) {
                     if let Ok((mut stream, _)) = listener.accept() {
+                        // Accepted sockets inherit non-blocking mode on
+                        // Windows; without this `ozii-cli stop` was ignored
+                        // whenever the request was not yet buffered.
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
                         let mut buf = [0; 512];
                         let _ = stream.read(&mut buf);
                         let request_str = String::from_utf8_lossy(&buf);

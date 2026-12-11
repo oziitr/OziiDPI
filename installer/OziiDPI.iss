@@ -1,5 +1,5 @@
 #define MyAppName "OziiDPI"
-#define MyAppVersion "1.1.1"
+#define MyAppVersion "1.2.0"
 #define MyAppPublisher "ozii"
 #define MyAppExeName "OziiDPI.exe"
 

@@ -1,13 +1,22 @@
 #![allow(clippy::collapsible_if)]
+//! Local HTTP CONNECT adapter (127.0.0.1 only).
+//!
+//! Discord / Chrome are pointed at this proxy. For allowlisted hosts the
+//! TLS ClientHello is captured and delivered by the native desync engine
+//! (`crate::desync`), which also resolves names through non-ISP DNS. Other
+//! hosts are relayed directly and untouched. Private / loopback targets are
+//! always refused so the proxy can never be abused to reach the LAN.
+
+use crate::desync::{DesyncEngine, extract_sni, first_record_len};
 use crate::diagnostics::DiagnosticsState;
 use crate::domain::DomainAllowlist;
-use crate::tunnel::{dev_log, establish_engine_tunnel, relay_streams};
-use httparse;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use crate::tunnel::{dev_log, relay_streams};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 pub struct AdapterProxy {
     pub port: u16,
@@ -17,7 +26,7 @@ pub struct AdapterProxy {
 impl AdapterProxy {
     pub fn start(
         port: u16,
-        engine_port: u16,
+        engine: Arc<DesyncEngine>,
         allowlist: Arc<DomainAllowlist>,
         diagnostics: Arc<Mutex<DiagnosticsState>>,
     ) -> Self {
@@ -25,22 +34,39 @@ impl AdapterProxy {
         let r_flag = running.clone();
 
         thread::spawn(move || {
-            // The HTTP CONNECT adapter is private to this user session. Raw
-            // reflected Discord TLS is received on the separate allowlisted
-            // forwarder, so the proxy itself never needs LAN exposure.
-            let listener = TcpListener::bind(format!("127.0.0.1:{}", port)).unwrap();
-            listener.set_nonblocking(true).unwrap();
+            let listener = match TcpListener::bind(("127.0.0.1", port)) {
+                Ok(listener) => listener,
+                Err(e) => {
+                    dev_log(&format!("[ADAPTER] bind 127.0.0.1:{port} failed: {e}"));
+                    return;
+                }
+            };
+            if listener.set_nonblocking(true).is_err() {
+                return;
+            }
 
             while r_flag.load(Ordering::Relaxed) {
-                if let Ok((mut client_stream, _)) = listener.accept() {
-                    let al = Arc::clone(&allowlist);
-                    let diag = Arc::clone(&diagnostics);
-
-                    thread::spawn(move || {
-                        handle_connection(&mut client_stream, engine_port, al, diag);
-                    });
+                match listener.accept() {
+                    Ok((client_stream, _)) => {
+                        // Windows: accepted sockets inherit the listener's
+                        // non-blocking mode. Without this, a CONNECT that is
+                        // not yet in the buffer reads as WouldBlock and the
+                        // connection was silently dropped (random failures).
+                        let _ = client_stream.set_nonblocking(false);
+                        let _ = client_stream.set_nodelay(true);
+                        let al = Arc::clone(&allowlist);
+                        let diag = Arc::clone(&diagnostics);
+                        let eng = Arc::clone(&engine);
+                        thread::spawn(move || {
+                            let mut client_stream = client_stream;
+                            handle_connection(&mut client_stream, &eng, &al, &diag);
+                        });
+                    }
+                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(20)),
                 }
-                thread::sleep(std::time::Duration::from_millis(10));
             }
         });
 
@@ -52,328 +78,324 @@ impl AdapterProxy {
     }
 }
 
-fn extract_sni(buf: &[u8]) -> Option<String> {
-    if buf.len() < 5 || buf[0] != 0x16 {
-        return None;
+/// True for loopback / private / link-local targets and local names.
+fn is_private_target(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") {
+        return true;
     }
-    let rec_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
-    let end = std::cmp::min(buf.len(), 5 + rec_len);
-    let mut p = 5;
-    if p >= end || buf[p] != 0x01 {
-        return None;
-    }
-    p += 1;
-    if p + 3 > end {
-        return None;
-    }
-    let hs_len = ((buf[p] as usize) << 16) | ((buf[p + 1] as usize) << 8) | buf[p + 2] as usize;
-    p += 3;
-    let hs_end = std::cmp::min(end, p + hs_len);
-    p += 34;
-    if p >= hs_end {
-        return None;
-    }
-    let sid_len = buf[p] as usize;
-    p += 1 + sid_len;
-    if p + 2 > hs_end {
-        return None;
-    }
-    let cs_len = u16::from_be_bytes([buf[p], buf[p + 1]]) as usize;
-    p += 2 + cs_len;
-    if p >= hs_end {
-        return None;
-    }
-    let cm_len = buf[p] as usize;
-    p += 1 + cm_len;
-    if p + 2 > hs_end {
-        return None;
-    }
-    let ext_total = u16::from_be_bytes([buf[p], buf[p + 1]]) as usize;
-    p += 2;
-    let ext_end = std::cmp::min(hs_end, p + ext_total);
-    while p + 4 <= ext_end {
-        let ext_type = u16::from_be_bytes([buf[p], buf[p + 1]]);
-        let ext_len = u16::from_be_bytes([buf[p + 2], buf[p + 3]]) as usize;
-        let data_start = p + 4;
-        let data_end = std::cmp::min(ext_end, data_start + ext_len);
-        if ext_type == 0x0000 {
-            let d = &buf[data_start..data_end];
-            if d.len() >= 5 && d[2] == 0x00 {
-                let name_len = u16::from_be_bytes([d[3], d[4]]) as usize;
-                if d.len() >= 5 + name_len {
-                    return std::str::from_utf8(&d[5..5 + name_len])
-                        .ok()
-                        .map(str::to_string);
-                }
-            }
-            return None;
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => {
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.octets()[0] == 0
         }
-        p = data_end;
+        Ok(IpAddr::V6(v6)) => {
+            let first = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (first & 0xfe00) == 0xfc00 // unique local
+                || (first & 0xffc0) == 0xfe80 // link local
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_private() || v4.is_loopback())
+        }
+        Err(_) => false,
     }
-    None
 }
 
-fn forward_to_engine(
+/// Splits "host:port" / "[v6]:port". Port defaults to `default_port`.
+fn split_host_port(value: &str, default_port: u16) -> (String, u16) {
+    if let Some(rest) = value.strip_prefix('[') {
+        if let Some((host, tail)) = rest.split_once(']') {
+            let port = tail
+                .strip_prefix(':')
+                .and_then(|p| p.parse().ok())
+                .unwrap_or(default_port);
+            return (host.to_string(), port);
+        }
+    }
+    match value.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') => (
+            host.to_string(),
+            port.parse().unwrap_or(default_port),
+        ),
+        _ => (value.to_string(), default_port),
+    }
+}
+
+/// Reads from `client` until `buf` holds the complete first TLS record.
+fn read_tls_record(client: &mut TcpStream, buf: &mut Vec<u8>) -> bool {
+    let mut tmp = [0u8; 8192];
+    loop {
+        if let Some(total) = first_record_len(buf) {
+            if buf.len() >= total {
+                return true;
+            }
+        } else if buf.len() >= 5 {
+            return false; // not TLS
+        }
+        if buf.len() > 64 * 1024 {
+            return false;
+        }
+        match client.read(&mut tmp) {
+            Ok(0) => return false,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Delivers a ClientHello through the desync engine and relays the session.
+fn tunnel_tls(
     client: &mut TcpStream,
-    engine_port: u16,
+    engine: &DesyncEngine,
     host: &str,
     port: u16,
-    buf: &[u8],
+    hello: &[u8],
     diagnostics: &Arc<Mutex<DiagnosticsState>>,
 ) {
-    if let Ok(mut engine) = TcpStream::connect(format!("127.0.0.1:{}", engine_port)) {
-        match establish_engine_tunnel(&mut engine, host, port) {
-            Ok(excess) => {
-                if engine.write_all(buf).is_ok() {
-                    if !excess.is_empty() {
-                        let _ = client.write_all(&excess);
-                    }
-                    diagnostics.lock().unwrap().discord_forwarded += 1;
-                    dev_log(&format!("[TRANSPARENT] {host}:{port} -> engine OK"));
-                    relay_streams(client, &mut engine, Some(format!("{host}:{port}")));
-                } else {
-                    diagnostics.lock().unwrap().discord_failed += 1;
-                }
-            }
-            Err(error) => {
-                diagnostics.lock().unwrap().discord_failed += 1;
-                dev_log(&format!(
-                    "[TRANSPARENT] {host}:{port} engine rejected: {error}"
-                ));
+    match engine.establish_tls(host, port, hello) {
+        Ok((mut server, first_answer)) => {
+            diagnostics.lock().unwrap().discord_forwarded += 1;
+            if client.write_all(&first_answer).is_ok() {
+                relay_streams(client, &mut server, Some(format!("{host}:{port}")));
             }
         }
-    } else {
-        diagnostics.lock().unwrap().discord_failed += 1;
-        dev_log(&format!("[TRANSPARENT] {host}:{port} engine unreachable"));
+        Err(error) => {
+            diagnostics.lock().unwrap().discord_failed += 1;
+            dev_log(&format!("[FAILED] {host}:{port} {error}"));
+        }
     }
 }
 
-fn passthrough_direct(
-    client: &mut TcpStream,
-    host: &str,
-    port: u16,
-    buf: &[u8],
-    _diagnostics: &Arc<Mutex<DiagnosticsState>>,
-) {
-    let target = format!("{host}:{port}");
-    if let Ok(mut direct) = TcpStream::connect(&target) {
-        if direct.write_all(buf).is_ok() {
-            dev_log(&format!("[PASSTHRU] {host}:{port}"));
-            crate::tunnel::relay_streams(client, &mut direct, Some(target));
+/// Direct relay (no DPI bypass) using the system resolver.
+fn relay_direct(client: &mut TcpStream, host: &str, port: u16, early: &[u8]) -> bool {
+    let addrs: Vec<_> = match (host, port).to_socket_addrs() {
+        Ok(a) => a.collect(),
+        Err(_) => return false,
+    };
+    for addr in addrs.iter().take(4) {
+        if is_private_target(&addr.ip().to_string()) {
+            continue;
+        }
+        if let Ok(mut direct) = TcpStream::connect_timeout(addr, Duration::from_secs(8)) {
+            if !early.is_empty() && direct.write_all(early).is_err() {
+                return false;
+            }
+            dev_log(&format!("[PASSTHROUGH] {host}:{port}"));
+            relay_streams(client, &mut direct, Some(format!("{host}:{port}")));
+            return true;
         }
     }
+    false
 }
 
 fn handle_connection(
     client: &mut TcpStream,
-    engine_port: u16,
-    allowlist: Arc<DomainAllowlist>,
-    diagnostics: Arc<Mutex<DiagnosticsState>>,
+    engine: &Arc<DesyncEngine>,
+    allowlist: &DomainAllowlist,
+    diagnostics: &Arc<Mutex<DiagnosticsState>>,
 ) {
+    let _ = client.set_read_timeout(Some(Duration::from_secs(15)));
     let mut buf = Vec::new();
-    let mut temp_buf = [0u8; 1024];
+    let mut tmp = [0u8; 4096];
 
-    client
-        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
-        .unwrap_or(());
-
-    loop {
-        match client.read(&mut temp_buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                buf.extend_from_slice(&temp_buf[..n]);
-                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                    break;
-                }
-                if buf.len() >= 5 && buf[0] == 0x16 {
-                    if let Some(sni) = extract_sni(&buf) {
-                        let is_allowed = allowlist.is_allowed(&sni);
-                        diagnostics
-                            .lock()
-                            .unwrap()
-                            .observed_hosts
-                            .insert(sni.clone());
-                        if is_allowed {
-                            forward_to_engine(client, engine_port, &sni, 443, &buf, &diagnostics);
-                        } else {
-                            passthrough_direct(client, &sni, 443, &buf, &diagnostics);
-                        }
-                        return;
-                    }
-                    dev_log(&format!(
-                        "[TLS-UNPARSED] tls_payload_len={} bytes={:02x}{:02x}{:02x}{:02x}",
-                        buf.len(),
-                        buf.first().copied().unwrap_or(0),
-                        buf.get(1).copied().unwrap_or(0),
-                        buf.get(2).copied().unwrap_or(0),
-                        buf.get(3).copied().unwrap_or(0)
-                    ));
-                }
-            }
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+    // Read the proxy request header (or a raw ClientHello from the
+    // transparent receiver).
+    let header_end = loop {
+        match client.read(&mut tmp) {
+            Ok(0) => return,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
             Err(_) => return,
         }
-    }
-
-    if buf.is_empty() {
-        return;
-    }
-
-    let mut headers = [httparse::EMPTY_HEADER; 32];
-    let mut req = httparse::Request::new(&mut headers);
-
-    if req.parse(&buf).is_err() {
-        return;
-    }
-
-    let n = buf.len();
-
-    if req.method == Some("CONNECT") {
-        if let Some(host_port) = req.path {
-            let host = host_port.split(':').next().unwrap_or(host_port);
-
-            // Log observed host and update counters
-            let is_allowed = {
-                let mut d = diagnostics.lock().unwrap();
-                d.observed_hosts.insert(host.to_string());
-
-                // Phase 74: Private Address Defense
-                let is_private = host == "localhost"
-                    || host == "127.0.0.1"
-                    || host == "::1"
-                    || host.starts_with("192.168.")
-                    || host.starts_with("10.")
-                    || (host.starts_with("172.") && {
-                        if let Some(second_octet) = host.split('.').nth(1) {
-                            if let Ok(num) = second_octet.parse::<u8>() {
-                                (16..=31).contains(&num)
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        }
-                    });
-
-                if is_private {
-                    d.non_discord_rejected += 1;
-                    false
-                } else if allowlist.is_allowed(host) {
-                    true
-                } else {
-                    d.non_discord_rejected += 1;
-                    false
-                }
+        if buf[0] == 0x16 {
+            // Raw TLS (reflected flow): route by SNI.
+            if !read_tls_record(client, &mut buf) {
+                return;
+            }
+            let Some(sni) = extract_sni(&buf) else {
+                return;
             };
-
-            if is_allowed {
-                // Connect to SpoofDPI engine
-                if let Ok(mut engine) = TcpStream::connect(format!("127.0.0.1:{}", engine_port)) {
-                    // Forward the initial CONNECT request and any extra buffered bytes to SpoofDPI
-                    if engine.write_all(&buf[..n]).is_ok() {
-                        diagnostics.lock().unwrap().discord_forwarded += 1;
-                        dev_log(&format!("[ALLOW] {host_port}"));
-                        relay_streams(client, &mut engine, Some(host_port.to_string()));
-                    } else {
-                        diagnostics.lock().unwrap().discord_failed += 1;
-                        dev_log(&format!("[FAILED] {host_port} reason=engine_write"));
-                    }
-                } else {
-                    diagnostics.lock().unwrap().discord_failed += 1;
-                    dev_log(&format!("[FAILED] {host_port} reason=engine_unreachable"));
-                }
+            diagnostics
+                .lock()
+                .unwrap()
+                .observed_hosts
+                .insert(sni.clone());
+            if is_private_target(&sni) {
+                return;
+            }
+            if allowlist.is_allowed(&sni) {
+                tunnel_tls(client, engine, &sni, 443, &buf, diagnostics);
             } else {
-                // Passthrough: connect directly to target (no DPI bypass)
-                if let Ok(mut direct) = TcpStream::connect(host_port) {
-                    let _ = client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
-                    dev_log(&format!("[PASSTHROUGH] {host_port}"));
-                    relay_streams(client, &mut direct, Some(host_port.to_string()));
-                } else {
-                    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
-                    dev_log(&format!("[FAILED] {host_port} reason=direct_unreachable"));
-                }
+                relay_direct(client, &sni, 443, &buf);
             }
+            return;
         }
-    } else {
-        // Fallback for non-CONNECT (e.g. plain HTTP). Not expected for Discord, but we'll block if not allowed.
-        // For simplicity and strictness, if it's not CONNECT we can just drop it,
-        // or parse the host header. Since Discord uses WSS/HTTPS, dropping plain HTTP is usually safe.
-        // We'll parse the Host header just in case.
-        let mut host = "";
-        for header in req.headers {
-            if header.name.eq_ignore_ascii_case("host") {
-                if let Ok(h) = std::str::from_utf8(header.value) {
-                    host = h.split(':').next().unwrap_or(h);
-                }
-                break;
-            }
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
         }
+        if buf.len() > 16 * 1024 {
+            return;
+        }
+    };
 
-        let is_allowed = {
-            let mut d = diagnostics.lock().unwrap();
-            if !host.is_empty() {
-                d.observed_hosts.insert(host.to_string());
-            }
+    let mut headers = [httparse::EMPTY_HEADER; 64];
+    let mut req = httparse::Request::new(&mut headers);
+    if req.parse(&buf).is_err() {
+        let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+        return;
+    }
+    let method = req.method.unwrap_or_default().to_string();
+    let path = req.path.unwrap_or_default().to_string();
+    let host_header = req
+        .headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case("host"))
+        .and_then(|h| std::str::from_utf8(h.value).ok())
+        .map(str::to_string);
 
-            // Phase 74: Private Address Defense
-            let is_private = host == "localhost"
-                || host == "127.0.0.1"
-                || host == "::1"
-                || host.starts_with("192.168.")
-                || host.starts_with("10.")
-                || (host.starts_with("172.") && {
-                    if let Some(second_octet) = host.split('.').nth(1) {
-                        if let Ok(num) = second_octet.parse::<u8>() {
-                            (16..=31).contains(&num)
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
-                });
+    if method.eq_ignore_ascii_case("CONNECT") {
+        let (host, port) = split_host_port(&path, 443);
+        let early = buf[header_end..].to_vec();
+        handle_connect(client, engine, allowlist, diagnostics, &host, port, early);
+        return;
+    }
 
-            if is_private {
-                d.non_discord_rejected += 1;
-                false
-            } else if allowlist.is_allowed(host) {
-                true
-            } else {
-                d.non_discord_rejected += 1;
-                false
-            }
-        };
-
-        if is_allowed {
-            if let Ok(mut engine) = TcpStream::connect(format!("127.0.0.1:{}", engine_port)) {
-                if engine.write_all(&buf[..n]).is_ok() {
+    // Plain HTTP proxy request (absolute-form). Discord never needs it, but
+    // keep it working for completeness.
+    let authority = path
+        .strip_prefix("http://")
+        .map(|rest| rest.split('/').next().unwrap_or_default().to_string())
+        .or(host_header)
+        .unwrap_or_default();
+    if authority.is_empty() {
+        let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+        return;
+    }
+    let (host, port) = split_host_port(&authority, 80);
+    diagnostics
+        .lock()
+        .unwrap()
+        .observed_hosts
+        .insert(host.clone());
+    if is_private_target(&host) {
+        diagnostics.lock().unwrap().non_discord_rejected += 1;
+        let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n");
+        return;
+    }
+    if allowlist.is_allowed(&host) {
+        match engine.connect_plain(&host, port) {
+            Ok(mut server) => {
+                if server.write_all(&buf).is_ok() {
                     diagnostics.lock().unwrap().discord_forwarded += 1;
-                    let hp = req
-                        .path
-                        .map(str::to_string)
-                        .unwrap_or_else(|| format!("{host}:80"));
-                    dev_log(&format!("[ALLOW] {hp}"));
-                    relay_streams(client, &mut engine, Some(hp));
-                } else {
-                    diagnostics.lock().unwrap().discord_failed += 1;
+                    relay_streams(client, &mut server, Some(format!("{host}:{port}")));
                 }
-            } else {
-                diagnostics.lock().unwrap().discord_failed += 1;
             }
-        } else {
-            // Passthrough HTTP directly
-            let hp = req
-                .path
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("{host}:80"));
-            let target = format!("{}:80", host);
-            if let Ok(mut direct) = TcpStream::connect(&target) {
-                let _ = direct.write_all(&buf[..n]);
-                dev_log(&format!("[PASSTHROUGH] {hp}"));
-                relay_streams(client, &mut direct, Some(hp));
-            } else {
+            Err(e) => {
+                diagnostics.lock().unwrap().discord_failed += 1;
+                dev_log(&format!("[FAILED] http {host}:{port} {e}"));
                 let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
             }
+        }
+    } else if !relay_direct(client, &host, port, &buf) {
+        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
+    }
+}
+
+fn handle_connect(
+    client: &mut TcpStream,
+    engine: &Arc<DesyncEngine>,
+    allowlist: &DomainAllowlist,
+    diagnostics: &Arc<Mutex<DiagnosticsState>>,
+    host: &str,
+    port: u16,
+    early: Vec<u8>,
+) {
+    diagnostics
+        .lock()
+        .unwrap()
+        .observed_hosts
+        .insert(host.to_string());
+
+    if host.is_empty() || is_private_target(host) {
+        diagnostics.lock().unwrap().non_discord_rejected += 1;
+        let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n");
+        dev_log(&format!("[REJECT] {host}:{port} private target"));
+        return;
+    }
+
+    if !allowlist.is_allowed(host) {
+        // Not a bypass target: plain relay, untouched.
+        let addrs: Vec<_> = match (host, port).to_socket_addrs() {
+            Ok(a) => a.filter(|a| !is_private_target(&a.ip().to_string())).collect(),
+            Err(_) => Vec::new(),
+        };
+        let direct = addrs
+            .iter()
+            .take(4)
+            .find_map(|a| TcpStream::connect_timeout(a, Duration::from_secs(8)).ok());
+        match direct {
+            Some(mut direct) => {
+                diagnostics.lock().unwrap().non_discord_forwarded += 1;
+                if client
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .is_err()
+                {
+                    return;
+                }
+                if !early.is_empty() && direct.write_all(&early).is_err() {
+                    return;
+                }
+                dev_log(&format!("[PASSTHROUGH] {host}:{port}"));
+                relay_streams(client, &mut direct, Some(format!("{host}:{port}")));
+            }
+            None => {
+                let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
+                dev_log(&format!("[FAILED] {host}:{port} direct_unreachable"));
+            }
+        }
+        return;
+    }
+
+    // Bypass target: accept the tunnel first so the client sends its
+    // ClientHello, then let the desync engine deliver it.
+    if client
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .is_err()
+    {
+        return;
+    }
+    let mut first = early;
+    if first.is_empty() {
+        let mut tmp = [0u8; 8192];
+        match client.read(&mut tmp) {
+            Ok(n) if n > 0 => first.extend_from_slice(&tmp[..n]),
+            _ => return,
+        }
+    }
+
+    if first[0] == 0x16 {
+        read_tls_record(client, &mut first);
+        tunnel_tls(client, engine, host, port, &first, diagnostics);
+        return;
+    }
+
+    // Non-TLS payload inside CONNECT (rare): plain connection, secure DNS.
+    match engine.connect_plain(host, port) {
+        Ok(mut server) => {
+            if server.write_all(&first).is_ok() {
+                diagnostics.lock().unwrap().discord_forwarded += 1;
+                relay_streams(client, &mut server, Some(format!("{host}:{port}")));
+            }
+        }
+        Err(e) => {
+            diagnostics.lock().unwrap().discord_failed += 1;
+            dev_log(&format!("[FAILED] {host}:{port} {e}"));
         }
     }
 }
@@ -381,166 +403,42 @@ fn handle_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::diagnostics::DiagnosticsState;
-    use crate::domain::DomainAllowlist;
-    use std::io::{Read, Write};
-    use std::net::{TcpListener, TcpStream};
-    use std::sync::Arc;
-    use std::thread;
-    use std::time::Duration;
-
-    fn get_free_port() -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
-    }
 
     #[test]
-    #[ignore = "Flaky socket race conditions in test runner"]
-    fn test_adapter_proxy_routing() {
-        let allowlist = Arc::new(DomainAllowlist::discord_default());
-        let diag = DiagnosticsState::new();
-
-        let adapter_port = get_free_port();
-        let engine_port = get_free_port();
-
-        // Spawn mock engine
-        let engine_running = Arc::new(AtomicBool::new(true));
-        let er = engine_running.clone();
-        let engine_listener = TcpListener::bind(format!("127.0.0.1:{}", engine_port)).unwrap();
-        engine_listener.set_nonblocking(true).unwrap();
-
-        thread::spawn(move || {
-            while er.load(Ordering::Relaxed) {
-                if let Ok((mut stream, _)) = engine_listener.accept() {
-                    let mut buf = [0; 1];
-                    let _ = stream.read(&mut buf);
-                    let _ = stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
-                    thread::sleep(Duration::from_secs(5));
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-        });
-
-        // Spawn adapter
-        let adapter = AdapterProxy::start(adapter_port, engine_port, allowlist, Arc::clone(&diag));
-        thread::sleep(Duration::from_millis(100)); // wait for it to bind
-
-        // Test 1: Allowed Domain
-        let mut client1 = TcpStream::connect(format!("127.0.0.1:{}", adapter_port)).unwrap();
-        client1
-            .write_all(b"CONNECT discord.com:443 HTTP/1.1\r\nHost: discord.com:443\r\n\r\n")
-            .unwrap();
-
-        let mut buf1 = [0; 512];
-        let n1 = client1.read(&mut buf1).unwrap();
-        let resp1 = String::from_utf8_lossy(&buf1[..n1]);
-        assert!(
-            resp1.contains("200 Connection Established"),
-            "Expected engine response for allowed domain"
-        );
-
-        // Test 2: Non-Discord Domain (should passthrough)
-        let mut client2 = TcpStream::connect(format!("127.0.0.1:{}", adapter_port)).unwrap();
-        client2
-            .write_all(b"CONNECT google.com:443 HTTP/1.1\r\nHost: google.com:443\r\n\r\n")
-            .unwrap();
-
-        let mut buf2 = [0; 512];
-        let n2 = client2.read(&mut buf2).unwrap();
-        let resp2 = String::from_utf8_lossy(&buf2[..n2]);
-        assert!(
-            resp2.contains("200 Connection Established") || !resp2.is_empty(),
-            "Expected passthrough 200 for non-Discord domain"
-        );
-
-        // Verify Diagnostics
-        let report = diag.lock().unwrap().generate_report();
-        assert_eq!(report.discord_forwarded, 1);
-        assert_eq!(report.non_discord_rejected, 1);
-        assert_eq!(report.non_discord_forwarded, 0);
-        assert!(report.observed_hosts.contains(&"discord.com".to_string()));
-        assert!(report.observed_hosts.contains(&"google.com".to_string()));
-
-        // Cleanup
-        adapter.stop();
-        engine_running.store(false, Ordering::Relaxed);
-    }
-
-    #[test]
-    #[ignore = "Flaky socket race conditions in test runner"]
-    fn test_adversarial_adapter_requests() {
-        let allowlist = Arc::new(DomainAllowlist::discord_default());
-        let diag = DiagnosticsState::new();
-
-        let adapter_port = get_free_port();
-        let engine_port = get_free_port();
-
-        // Spawn mock engine
-        let engine_running = Arc::new(AtomicBool::new(true));
-        let er = engine_running.clone();
-        let engine_listener = TcpListener::bind(format!("127.0.0.1:{}", engine_port)).unwrap();
-        engine_listener.set_nonblocking(true).unwrap();
-
-        thread::spawn(move || {
-            while er.load(Ordering::Relaxed) {
-                if let Ok((mut stream, _)) = engine_listener.accept() {
-                    let mut buf = [0; 1];
-                    let _ = stream.read(&mut buf);
-                    let _ = stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-        });
-
-        // Spawn adapter
-        let adapter = AdapterProxy::start(adapter_port, engine_port, allowlist, Arc::clone(&diag));
-        thread::sleep(Duration::from_millis(100)); // wait for it to bind
-
-        let test_cases = vec![
-            (
-                b"CONNECT 127.0.0.1:443 HTTP/1.1\r\n\r\n".as_slice(),
-                "127.0.0.1 rejected",
-            ),
-            (
-                b"CONNECT localhost:443 HTTP/1.1\r\n\r\n".as_slice(),
-                "localhost rejected",
-            ),
-            (
-                b"CONNECT 192.168.1.1:443 HTTP/1.1\r\n\r\n".as_slice(),
-                "rfc1918 rejected",
-            ),
-            (
-                b"CONNECT evil-discord.com:443 HTTP/1.1\r\n\r\n".as_slice(),
-                "spoofed prefix rejected",
-            ),
-            (
-                b"CONNECT discord.com.evil.test:443 HTTP/1.1\r\n\r\n".as_slice(),
-                "spoofed suffix rejected",
-            ),
-            (
-                b"CONNECT ::1:443 HTTP/1.1\r\n\r\n".as_slice(),
-                "ipv6 loopback rejected",
-            ),
-        ];
-
-        for (payload, _desc) in test_cases {
-            let mut client = TcpStream::connect(format!("127.0.0.1:{}", adapter_port)).unwrap();
-            client.write_all(payload).unwrap();
-
-            let mut buf = [0; 512];
-            let n = client.read(&mut buf).unwrap();
-            let resp = String::from_utf8_lossy(&buf[..n]);
-            assert!(
-                resp.contains("200")
-                    || resp.contains("403")
-                    || resp.contains("502")
-                    || resp.is_empty(),
-                "Expected 200/403/502 or drop for adversarial payload"
-            );
+    fn private_targets_are_refused() {
+        for host in [
+            "localhost",
+            "127.0.0.1",
+            "::1",
+            "[::1]",
+            "10.0.0.5",
+            "172.16.4.4",
+            "192.168.1.1",
+            "169.254.1.1",
+            "0.0.0.0",
+            "printer.local",
+            "fd00::1",
+        ] {
+            assert!(is_private_target(host), "{host} should be private");
         }
+        for host in ["discord.com", "162.159.128.233", "172.15.0.1", "2606:4700::1"] {
+            assert!(!is_private_target(host), "{host} should be public");
+        }
+    }
 
-        // Cleanup
-        adapter.stop();
-        engine_running.store(false, Ordering::Relaxed);
+    #[test]
+    fn host_port_parsing() {
+        assert_eq!(
+            split_host_port("discord.com:443", 80),
+            ("discord.com".to_string(), 443)
+        );
+        assert_eq!(
+            split_host_port("[2606:4700::1]:8443", 443),
+            ("2606:4700::1".to_string(), 8443)
+        );
+        assert_eq!(
+            split_host_port("gateway.discord.gg", 443),
+            ("gateway.discord.gg".to_string(), 443)
+        );
     }
 }
